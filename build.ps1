@@ -66,6 +66,7 @@ if ($SetupOnly) {
 Push-Location $ProjectRoot
 try {
     & $VenvPython -m pytest -q
+    if ($LASTEXITCODE -ne 0) { throw '自動テストに失敗したためビルドを停止しました。' }
     Invoke-CleanPyInstaller 'dist\one-folder' 'build\one-folder' 'GakumasMusicExtractor-onedir.spec'
     $OnedirExe = Join-Path $ProjectRoot 'dist\one-folder\GakumasMusicExtractor\GakumasMusicExtractor.exe'
     $OnedirReport = Join-Path $ProjectRoot 'dist\one-folder\self-test.json'

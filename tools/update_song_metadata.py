@@ -32,6 +32,10 @@ SOLO_SUFFIX_RE = re.compile(
     r"\s*[\[［][^\]］]*?solo\s*ver\.?[\]］]\s*$",
     re.IGNORECASE,
 )
+SOLO_TRACK_RE = re.compile(
+    r"^(?P<title>.*?)\s*[\[［]\s*(?P<performer>.+?)\s+solo\s*ver\.?\s*[\]］]\s*$",
+    re.IGNORECASE,
+)
 
 
 def _fetch(url: str) -> str:
@@ -67,6 +71,28 @@ def _source_title_key(value: str) -> str:
     value = unicodedata.normalize("NFKC", value).strip()
     value = SOLO_SUFFIX_RE.sub("", value)
     return metadata_key(value)
+
+
+def _person_key(value: str) -> str:
+    return re.sub(r"\s+", "", metadata_key(value))
+
+
+def _solo_track_parts(
+    value: str,
+    character_ids: dict[str, tuple[str, str]],
+) -> tuple[str, str, str] | None:
+    clean = html.unescape(re.sub(r"<[^>]+>", " ", str(value)))
+    clean = re.sub(r"\s+", " ", clean).strip()
+    match = SOLO_TRACK_RE.match(clean)
+    if not match:
+        return None
+    character = character_ids.get(_person_key(match.group("performer")))
+    if character is None:
+        return None
+    character_id, character_name = character
+    base_title = match.group("title").strip()
+    official_title = f"{base_title} [{character_name} Solo Ver.]"
+    return base_title, character_id, official_title
 
 
 def _parse_credits(value: Any) -> dict[str, str]:
@@ -140,6 +166,7 @@ def _add_soundtrack_release(
 def build_catalog(
     records: list[dict[str, Any]],
     song_names: dict[str, str],
+    characters: dict[str, str],
     soundtrack_document: str = "",
 ) -> dict[str, Any]:
     known_titles: dict[str, str] = {}
@@ -149,6 +176,19 @@ def build_catalog(
     songs: dict[str, dict[str, str]] = {}
     credit_scores: dict[str, int] = {}
     releases: dict[str, tuple[str, str, str, str]] = {}
+    character_ids = {
+        _person_key(name): (character_id, name)
+        for character_id, name in characters.items()
+        if character_id != "all" and name
+    }
+    solo_game_keys: dict[tuple[str, str], list[str]] = {}
+    for game_key, title in song_names.items():
+        parts = str(game_key).split("/")
+        if len(parts) != 2 or parts[1] not in characters:
+            continue
+        solo_game_keys.setdefault((metadata_key(title), parts[1]), []).append(str(game_key))
+    solo_releases: dict[str, dict[str, Any]] = {}
+    solo_base_titles: dict[str, str] = {}
 
     for record in records:
         categories = record.get("category") or []
@@ -161,12 +201,36 @@ def build_catalog(
             tracks = [(str(record.get("title") or ""), "")]
         else:
             tracks = [
-                (str(track.get("name") or ""), str(track.get("index") or ""))
+                (str(track.get("name") or "").strip(), str(track.get("index") or "").strip())
                 for track in record.get("tracks") or []
                 if isinstance(track, dict)
             ]
 
         for track_title, track_number in tracks:
+            solo = _solo_track_parts(track_title, character_ids)
+            if solo is not None:
+                raw_title, character_id, official_title = solo
+                title = known_titles.get(metadata_key(raw_title))
+                if not title:
+                    continue
+                for game_key in solo_game_keys.get((metadata_key(title), character_id), []):
+                    candidate: dict[str, Any] = {
+                        "track_title": official_title,
+                        "performer": characters[character_id],
+                        "album": str(record.get("title") or "").strip(),
+                        "release_date": date,
+                        "track_number": track_number,
+                        "source_url": detail_url,
+                        "credits": credits,
+                    }
+                    previous = solo_releases.get(game_key)
+                    if previous is None or (
+                        date and date < str(previous.get("release_date") or "9999-99-99")
+                    ):
+                        solo_releases[game_key] = candidate
+                        solo_base_titles[game_key] = title
+                continue
+
             title = known_titles.get(_source_title_key(track_title))
             if not title:
                 continue
@@ -204,13 +268,35 @@ def build_catalog(
             if not metadata.get(field) and base.get(field):
                 metadata[field] = base[field]
 
+    for game_key, release in solo_releases.items():
+        base = songs.get(solo_base_titles[game_key], {})
+        metadata = {
+            "track_title": str(release["track_title"]),
+            "performer": str(release["performer"]),
+            "album": str(release["album"]),
+            "release_date": str(release["release_date"]),
+            "track_number": str(release["track_number"]),
+            "source_url": str(release["source_url"]),
+        }
+        release_credits = release.get("credits") or {}
+        for field in ("lyricist", "composer", "arranger"):
+            if release_credits.get(field):
+                metadata[field] = str(release_credits[field])
+            elif base.get(field):
+                metadata[field] = str(base[field])
+        if release_credits:
+            metadata["credit_source_url"] = str(release["source_url"])
+        elif base.get("credit_source_url"):
+            metadata["credit_source_url"] = str(base["credit_source_url"])
+        songs[game_key] = metadata
+
     verified_at = datetime.now().date().isoformat()
     for metadata in songs.values():
         metadata["verified_at"] = verified_at
 
     return {
         "_meta": {
-            "schema": 1,
+            "schema": 2,
             "generated_at": verified_at,
             "sources": [DISCOGRAPHY_URL, SOUNDTRACK_URL],
             "policy": "公式レーベル掲載値のみ。未確認項目は空欄。",
@@ -230,9 +316,13 @@ def main() -> int:
     song_names = json.loads(
         (PROJECT_ROOT / "config" / "song_names.json").read_text(encoding="utf-8")
     )
+    characters = json.loads(
+        (PROJECT_ROOT / "config" / "characters.json").read_text(encoding="utf-8")
+    )
     catalog = build_catalog(
         _discography_records(_fetch(DISCOGRAPHY_URL)),
         song_names,
+        characters,
         _fetch(SOUNDTRACK_URL),
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)

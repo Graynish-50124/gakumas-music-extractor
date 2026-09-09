@@ -18,10 +18,20 @@ from .audio import (
     write_mp3_tags,
     write_wav_info_tags,
 )
+from .lyrics import LyricsExtractionError, SyncedLyrics, extract_synced_lyrics
+from .song_metadata import export_artist, export_metadata, export_title
 from .models import (
     FILENAME_ORIGINAL,
     FILENAME_TITLE,
     FILENAME_TITLE_CHARACTER,
+    FOLDER_ALBUM,
+    FOLDER_ALBUM_ARTIST,
+    FOLDER_ARRANGER,
+    FOLDER_ARTIST,
+    FOLDER_COMPOSER,
+    FOLDER_LYRICIST,
+    FOLDER_RELEASE_YEAR,
+    METADATA_FOLDER_FIELDS,
     VALID_FILENAME_FORMATS,
     KIND_LIVE,
     SINGING_INST,
@@ -105,7 +115,7 @@ class ExtractionEngine:
         self.log = log or (lambda message: None)
         self.cancel_event = cancel_event or threading.Event()
         self.session = requests.Session()
-        self._claimed_filenames: dict[str, str] = {}
+        self._claimed_filenames: dict[tuple[str, str], str] = {}
 
     def extract(
         self,
@@ -121,6 +131,7 @@ class ExtractionEngine:
 
         written: list[Path] = []
         artwork_cache: dict[tuple[int, str], bytes] = {}
+        lyrics_cache: dict[tuple[int, str], SyncedLyrics] = {}
         total = max(len(groups), 1)
         for index, group in enumerate(groups):
             self._check_cancel()
@@ -144,6 +155,33 @@ class ExtractionEngine:
                     self.log(f"{display}: 対応するアルバムアートがありません")
 
             embedded_artwork = artwork if options.embed_artwork else None
+            synced_lyrics: SyncedLyrics | None = None
+            if (
+                options.embed_synced_lyrics
+                and (options.save_wav or options.save_flac)
+                and group.data_type == KIND_LIVE
+            ):
+                if group.lyrics_timeline is None:
+                    self.log(f"{display}: 対応を確認できた同期歌詞タイムラインがありません")
+                else:
+                    lyrics_key = (group.lyrics_timeline.object_id, group.lyrics_timeline.md5)
+                    synced_lyrics = lyrics_cache.get(lyrics_key)
+                    if synced_lyrics is None:
+                        try:
+                            lyrics_raw = self._obtain(group.lyrics_timeline, index, total)
+                            synced_lyrics = extract_synced_lyrics(
+                                group.lyrics_timeline, lyrics_raw
+                            )
+                            lyrics_cache[lyrics_key] = synced_lyrics
+                        except LyricsExtractionError as exc:
+                            self.log(
+                                f"{display}: 同期歌詞を安全に確認できなかったため埋め込みを省略: {exc}"
+                            )
+                    if synced_lyrics is not None:
+                        self.log(
+                            f"{display}: ゲーム内タイムラインから同期歌詞"
+                            f"{len(synced_lyrics.lines)}行を確認"
+                        )
 
             if options.save_awb and "AWB" in group.assets:
                 written.extend(
@@ -186,6 +224,7 @@ class ExtractionEngine:
                             converted.mimetype,
                             options,
                             embedded_artwork,
+                            synced_lyrics,
                         )
                     )
                     formats = "WAV／FLAC" if options.save_wav and options.save_flac else (
@@ -204,7 +243,12 @@ class ExtractionEngine:
         by_key = {group.key: group for group in catalog}
         result = list(selected)
         for group in selected:
-            result.extend(by_key[key] for key in group.related_live_keys if key in by_key)
+            if group.data_type == KIND_LIVE:
+                continue
+            result.extend(
+                by_key[key] for key in group.related_live_keys
+                if key in by_key and by_key[key].data_type == KIND_LIVE
+            )
         return result
 
     def _validate_output(self, output_dir: Path) -> None:
@@ -229,17 +273,27 @@ class ExtractionEngine:
         if raw is None:
             raw = self._obtain(asset, index, total)
             raw_cache[format_key] = raw
-        filename = self._output_filename(group, asset, asset.extension, options.filename_format)
-        target = options.output_dir / filename
+        target_dir = self._output_directory(group, options)
+        filename = self._output_filename(
+            group,
+            asset,
+            asset.extension,
+            options.filename_format,
+            target_dir,
+        )
+        target = target_dir / filename
         output = raw
-        metadata = group.metadata if options.embed_official_metadata else None
-        if format_key == "MP3" and (
-            artwork is not None or (metadata is not None and metadata.has_official_info)
-        ):
+        artist = self._character_name(group)
+        metadata = export_metadata(
+            group,
+            options.embed_official_metadata,
+            artist=artist,
+        )
+        if format_key == "MP3":
             output = write_mp3_tags(
                 raw,
-                title=group.title or group.internal_id,
-                artist=self._character_name(group),
+                title=export_title(group),
+                artist=artist,
                 artwork=artwork,
                 metadata=metadata,
             )
@@ -257,10 +311,15 @@ class ExtractionEngine:
         mimetype: str,
         options: ExtractionOptions,
         artwork: bytes | None,
+        lyrics: SyncedLyrics | None = None,
     ) -> list[Path]:
-        title = group.title or group.internal_id
         artist = self._character_name(group)
-        metadata = group.metadata if options.embed_official_metadata else None
+        metadata = export_metadata(
+            group,
+            options.embed_official_metadata,
+            artist=artist,
+        )
+        title = export_title(group)
         samples: list[tuple[int | None, bytes]] = []
         if mimetype != "application/zip":
             samples.append((None, data))
@@ -273,13 +332,15 @@ class ExtractionEngine:
                 )
 
         def target_for(extension: str, counter: int | None) -> Path:
+            target_dir = self._output_directory(group, options)
             filename = self._output_filename(
                 group,
                 source,
                 extension,
                 options.filename_format,
+                target_dir,
             )
-            target = options.output_dir / filename
+            target = target_dir / filename
             if counter is None:
                 return target
             return target.with_name(f"{target.stem}_{counter:02d}{target.suffix}")
@@ -307,6 +368,7 @@ class ExtractionEngine:
                     artist=artist,
                     artwork=artwork,
                     metadata=metadata,
+                    lyrics=lyrics,
                 )
                 if self._write_new(target, tagged):
                     written.append(target)
@@ -324,6 +386,7 @@ class ExtractionEngine:
                     artist=artist,
                     artwork=artwork,
                     metadata=metadata,
+                    lyrics=lyrics,
                 )
                 if self._write_new(target, flac):
                     written.append(target)
@@ -341,8 +404,15 @@ class ExtractionEngine:
             return []
         mime = detect_image_mime(artwork)
         extension = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}[mime]
-        filename = self._output_filename(group, asset, extension, options.filename_format)
-        target = options.output_dir / filename
+        target_dir = self._output_directory(group, options)
+        filename = self._output_filename(
+            group,
+            asset,
+            extension,
+            options.filename_format,
+            target_dir,
+        )
+        target = target_dir / filename
         if self._write_new(target, artwork):
             self.log(f"アルバムアートを保存: {target.name}")
             return [target]
@@ -401,18 +471,37 @@ class ExtractionEngine:
         return f"{self._character_name(group)} / {group.title or group.internal_id}"
 
     def _character_name(self, group: SongGroup) -> str:
-        character_id = group.character_id
-        if not character_id:
-            return "共通"
-        direct = self.characters.get(character_id)
-        if direct:
-            return direct
-        if len(character_id) % 4 == 0:
-            members = [character_id[index : index + 4] for index in range(0, len(character_id), 4)]
-            names = [self.characters.get(member) for member in members]
-            if all(names):
-                return "・".join(str(name) for name in names)
-        return character_id
+        return export_artist(group, self.characters)
+
+    def _output_directory(self, group: SongGroup, options: ExtractionOptions) -> Path:
+        metadata = export_metadata(
+            group,
+            options.embed_official_metadata,
+            artist=self._character_name(group),
+        )
+        values = {
+            FOLDER_ARTIST: self._character_name(group),
+            FOLDER_ALBUM: metadata.album,
+            FOLDER_ALBUM_ARTIST: metadata.album_artist,
+            FOLDER_COMPOSER: metadata.composer,
+            FOLDER_LYRICIST: metadata.lyricist,
+            FOLDER_ARRANGER: metadata.arranger,
+            FOLDER_RELEASE_YEAR: self._release_year(metadata.release_date),
+        }
+        directory = options.output_dir
+        allowed = set(METADATA_FOLDER_FIELDS)
+        for field in dict.fromkeys(options.folder_structure):
+            if field not in allowed:
+                continue
+            value = values.get(field, "").strip()
+            if value:
+                directory /= _safe_filename(value)[:80]
+        return directory
+
+    @staticmethod
+    def _release_year(release_date: str) -> str:
+        match = re.search(r"(?<!\d)(\d{4})(?!\d)", release_date)
+        return match.group(1) if match else ""
 
     def _output_filename(
         self,
@@ -420,6 +509,7 @@ class ExtractionEngine:
         asset: AssetRef,
         extension: str,
         filename_format: str,
+        directory: Path | None = None,
     ) -> str:
         if filename_format not in VALID_FILENAME_FORMATS:
             filename_format = FILENAME_TITLE_CHARACTER
@@ -431,7 +521,7 @@ class ExtractionEngine:
                 stem = f"{title}＿{self._character_name(group)}{variant}"
             else:
                 stem = f"{title}{variant}"
-        return self._claim_filename(stem, extension, group, filename_format)
+        return self._claim_filename(stem, extension, group, filename_format, directory)
 
     @staticmethod
     def _filename_title_and_variant(group: SongGroup) -> tuple[str, str]:
@@ -459,10 +549,12 @@ class ExtractionEngine:
         extension: str,
         group: SongGroup,
         filename_format: str,
+        directory: Path | None = None,
     ) -> str:
         extension = extension.casefold()
         candidate = f"{_safe_filename(stem)}.{extension}"
-        key = candidate.casefold()
+        scope = str(directory or "").casefold()
+        key = (scope, candidate.casefold())
         owner = self._claimed_filenames.get(key)
         if owner in {None, group.key}:
             self._claimed_filenames[key] = group.key
@@ -479,7 +571,7 @@ class ExtractionEngine:
         while True:
             suffix = "" if counter == 1 else f"＿{counter}"
             candidate = f"{_safe_filename(collision_stem + suffix)}.{extension}"
-            key = candidate.casefold()
+            key = (scope, candidate.casefold())
             owner = self._claimed_filenames.get(key)
             if owner in {None, group.key}:
                 self._claimed_filenames[key] = group.key

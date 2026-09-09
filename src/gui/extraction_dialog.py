@@ -26,6 +26,7 @@ from core.models import (
     FILENAME_TITLE_CHARACTER,
     ExtractionOptions,
 )
+from gui.metadata_folder_picker import MetadataFolderPicker
 
 
 class ExtractionDialog(QDialog):
@@ -49,34 +50,45 @@ class ExtractionDialog(QDialog):
         self.awb.setChecked(settings.default_awb)
         self.mp3.setChecked(settings.default_mp3)
         self.acb.setChecked(settings.default_acb)
-        for item in (self.wav, self.flac, self.awb, self.mp3, self.acb):
+        for item in (self.flac, self.wav, self.awb, self.mp3, self.acb):
             formats_layout.addWidget(item)
 
         extras = QGroupBox("追加オプション")
         extras_layout = QVBoxLayout(extras)
-        self.live = QCheckBox("関連するライブ音源も取得（normal / trueを区別）")
+        self.live = QCheckBox("通常曲の選択に、関連するライブ音源も追加")
+        self.live.setToolTip("ライブ曲を選んだ場合に通常曲が追加されることはありません")
         self.normalize_loudness = QCheckBox(
             "音量を一般的な配信音源にそろえる（-14 LUFS、WAV／FLACのみ）"
         )
-        self.official_metadata = QCheckBox("正式な楽曲情報をWAV／FLAC／MP3へ書き込む")
+        self.official_metadata = QCheckBox("確認済みの作詞・作曲・編曲情報を書き込む")
+        self.synced_lyrics = QCheckBox(
+            "ライブ音源にゲーム内の同期歌詞を埋め込む（確認できた版のみ）"
+        )
         self.artwork = QCheckBox("アルバムアートをWAV／FLAC／MP3に埋め込む")
         self.artwork_file = QCheckBox("アルバムアートを画像ファイルでも保存")
         self.official_metadata.setChecked(settings.default_official_metadata)
+        self.synced_lyrics.setChecked(settings.default_synced_lyrics)
         self.normalize_loudness.setChecked(settings.default_normalize_loudness)
         self.artwork.setChecked(settings.default_artwork)
         self.artwork_file.setChecked(settings.default_artwork_file)
         self.official_metadata.setToolTip(
-            "公式サイトで確認済みの作詞・作曲・編曲・収録作品・発売日などを付与します"
+            "確認できた作詞・作曲・編曲情報と出典などを付与します。"
+            "曲名・アルバム名・アーティストはこの設定に関係なく指定の規則で書き込みます"
+        )
+        self.synced_lyrics.setToolTip(
+            "フル／短縮ライブ専用タイムラインを特定できた場合だけWAV／FLACへ埋め込みます。"
+            "通常音源には波形推測で付与しません"
         )
         self.normalize_loudness.setToolTip(
             "聴感上の音量を-14 LUFSへ調整し、音割れ防止のため最大ピークを-1 dBTPに抑えます。"
-            "元AWB／ACB／MP3は変更しません"
+            "元AWB／ACB／MP3の音声には音量補正をかけません"
         )
         self.artwork.setToolTip("対応画像がない曲は画像を埋め込まず音源のみ保存します")
         self.artwork_file.setToolTip("ゲーム内画像の形式（通常はPNG）のまま音源とは別に保存します")
         extras_layout.addWidget(self.live)
         extras_layout.addWidget(self.normalize_loudness)
         extras_layout.addWidget(self.official_metadata)
+        extras_layout.addWidget(self.synced_lyrics)
         extras_layout.addWidget(self.artwork)
         extras_layout.addWidget(self.artwork_file)
 
@@ -86,6 +98,7 @@ class ExtractionDialog(QDialog):
         self.filename_format.addItem("楽曲名［ライブ・短縮版など］", FILENAME_TITLE)
         format_index = self.filename_format.findData(settings.filename_format)
         self.filename_format.setCurrentIndex(format_index if format_index >= 0 else 0)
+        self.folder_structure = MetadataFolderPicker(settings.folder_structure)
 
         self.output = QLineEdit(str(settings.resolved_output_dir))
         browse = QPushButton("参照...")
@@ -96,12 +109,20 @@ class ExtractionDialog(QDialog):
 
         form = QFormLayout()
         form.addRow("ファイル名", self.filename_format)
+        form.addRow("フォルダ分け", self.folder_structure)
         form.addRow("出力先", output_row)
 
         note = QLabel(
+            "曲名・アルバム名: 曲名[ライブ・短縮]（該当する区分のみ）\n"
+            "アーティスト: キャラクター名／アルバムアーティスト: 学園アイドルマスター\n"
+            "発売日・曲順・ディスク番号は書き込みません。\n"
+            "FLACはWAV相当のPCMから可逆変換します。"
+        )
+        note.setToolTip(
             "WAVはゲーム内のHCA等の圧縮音源をPCMへデコードしたものです。\n"
             "FLACはそのWAV相当のPCMデータから可逆圧縮で変換します。\n"
-            "音量補正はWAV／FLACだけに適用し、元AWB／ACB／MP3は変更しません。\n"
+            "音量補正はWAV／FLACだけに適用し、元AWB／ACB／MP3の音声は変更しません。\n"
+            "同期歌詞は対応するゲーム内ライブ用タイムラインが確認できた場合だけ付与します。\n"
             "CD等のロスレスマスターを復元するものではありません。\n"
             "曲名が未登録の場合は内部名を使用します。同名衝突時だけ識別子を補います。"
         )
@@ -151,7 +172,9 @@ class ExtractionDialog(QDialog):
             save_acb=self.acb.isChecked(),
             embed_artwork=self.artwork.isChecked(),
             embed_official_metadata=self.official_metadata.isChecked(),
+            embed_synced_lyrics=self.synced_lyrics.isChecked(),
             save_artwork=self.artwork_file.isChecked(),
             include_live=self.live.isChecked(),
             filename_format=str(self.filename_format.currentData()),
+            folder_structure=self.folder_structure.fields(),
         )

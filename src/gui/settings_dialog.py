@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 
 from core.config import AppSettings, ConfigStore
 from core.models import FILENAME_ORIGINAL, FILENAME_TITLE, FILENAME_TITLE_CHARACTER
+from gui.metadata_folder_picker import MetadataFolderPicker
 
 
 class PathField(QWidget):
@@ -90,7 +91,15 @@ class SettingsDialog(QDialog):
         )
         self.artwork = QCheckBox("アルバムアートをWAV／FLAC／MP3に埋め込む")
         self.artwork_file = QCheckBox("アルバムアートを画像ファイルでも保存")
-        self.official_metadata = QCheckBox("正式な楽曲情報をWAV／FLAC／MP3へ書き込む")
+        self.official_metadata = QCheckBox("確認済みの作詞・作曲・編曲情報を書き込む")
+        self.official_metadata.setToolTip(
+            "曲名は曲名[ライブ・短縮]、アーティストはキャラクター名。"
+            "アルバム名はアーティスト名、ライブ音源はアーティスト名[ライブ]。"
+            "アルバムアーティストは学園アイドルマスター。発売日・曲順・ディスク番号は付けません"
+        )
+        self.synced_lyrics = QCheckBox(
+            "ライブ音源にゲーム内の同期歌詞を埋め込む（確認できた版のみ）"
+        )
         self.wav.setChecked(settings.default_wav)
         self.flac.setChecked(settings.default_flac)
         self.awb.setChecked(settings.default_awb)
@@ -100,12 +109,18 @@ class SettingsDialog(QDialog):
         self.artwork.setChecked(settings.default_artwork)
         self.artwork_file.setChecked(settings.default_artwork_file)
         self.official_metadata.setChecked(settings.default_official_metadata)
+        self.synced_lyrics.setChecked(settings.default_synced_lyrics)
+        self.synced_lyrics.setToolTip(
+            "フル／短縮ライブ専用タイムラインを特定できた場合だけWAV／FLACへ埋め込みます。"
+            "通常音源には波形推測で付与しません"
+        )
         self.filename_format = QComboBox()
         self.filename_format.addItem("楽曲名＿キャラクター名［ライブ・短縮版など］", FILENAME_TITLE_CHARACTER)
         self.filename_format.addItem("元のファイル名そのまま", FILENAME_ORIGINAL)
         self.filename_format.addItem("楽曲名［ライブ・短縮版など］", FILENAME_TITLE)
         format_index = self.filename_format.findData(settings.filename_format)
         self.filename_format.setCurrentIndex(format_index if format_index >= 0 else 0)
+        self.folder_structure = MetadataFolderPicker(settings.folder_structure)
         self.auto_scan = QCheckBox("起動時に自動スキャン")
         self.auto_scan.setChecked(settings.auto_scan)
         self.theme = QComboBox()
@@ -114,8 +129,8 @@ class SettingsDialog(QDialog):
         self.theme.addItem("ライト", "light")
         self.theme.setCurrentIndex(max(0, self.theme.findData(settings.theme)))
         for widget in (
-            self.wav,
             self.flac,
+            self.wav,
             self.awb,
             self.mp3,
             self.acb,
@@ -123,10 +138,12 @@ class SettingsDialog(QDialog):
             self.artwork,
             self.artwork_file,
             self.official_metadata,
+            self.synced_lyrics,
             self.auto_scan,
         ):
             defaults_form.addRow("", widget)
         defaults_form.addRow("既定のファイル名", self.filename_format)
+        defaults_form.addRow("既定のフォルダ分け", self.folder_structure)
         defaults_form.addRow("表示テーマ", self.theme)
         tabs.addTab(defaults_tab, "抽出 / 表示")
 
@@ -173,7 +190,9 @@ class SettingsDialog(QDialog):
             default_artwork=self.artwork.isChecked(),
             default_artwork_file=self.artwork_file.isChecked(),
             default_official_metadata=self.official_metadata.isChecked(),
+            default_synced_lyrics=self.synced_lyrics.isChecked(),
             filename_format=str(self.filename_format.currentData()),
+            folder_structure=self.folder_structure.fields(),
             filter_types=list(self.settings.filter_types),
             auto_scan=self.auto_scan.isChecked(),
             online_fallback=self.online_fallback.isChecked(),

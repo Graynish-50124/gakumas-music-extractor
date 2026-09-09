@@ -61,8 +61,25 @@ def _song_title(mapping: dict[str, str], group: SongGroup) -> str:
     return ""
 
 
-def _artwork_names(group: SongGroup) -> tuple[str, ...]:
-    """Return jacket resource names in game-preference order."""
+def _artwork_names(
+    group: SongGroup, jacket_mapping: dict[str, str] | None = None
+) -> tuple[str, ...]:
+    """Return the exact Music-master jacket, with legacy fallback for callers."""
+
+    if jacket_mapping is not None:
+        jacket_id = next(
+            (
+                jacket_mapping[key]
+                for key in (
+                    group.base_name,
+                    f"{group.internal_id}/{group.character_id}",
+                    group.internal_id,
+                )
+                if jacket_mapping.get(key)
+            ),
+            "",
+        )
+        return (f"img_general_music_jacket_{jacket_id}.png",) if jacket_id else ()
 
     if group.data_type == KIND_BGM:
         return ("img_general_music_jacket_bgm-01.png",)
@@ -83,10 +100,30 @@ def _artwork_names(group: SongGroup) -> tuple[str, ...]:
     )
 
 
+def _lyrics_timeline_names(group: SongGroup) -> tuple[str, ...]:
+    """Return only timeline names whose timing is explicit for this live asset."""
+
+    if group.data_type != KIND_LIVE:
+        return ()
+    if group.version.casefold().startswith("true-"):
+        return (f"tln_live_{group.internal_id}.unity3d",)
+    if not group.version.casefold().startswith("normal-"):
+        return ()
+    if group.internal_id.startswith("all-"):
+        # Character-specific choreography/timing takes precedence.  Some early
+        # short takes intentionally share the common timeline instead.
+        return (
+            f"tln_live_{group.character_id}_{group.internal_id}-{group.version}.unity3d",
+            f"tln_live_cmmn_{group.internal_id}-{group.version}.unity3d",
+        )
+    return (f"tln_live_{group.internal_id}-{group.version}.unity3d",)
+
+
 def scan_music_assets(
     manifest: Any,
     song_names: dict[str, str] | None = None,
     song_metadata: dict[str, SongMetadata] | None = None,
+    song_jackets: dict[str, str] | None = None,
 ) -> list[SongGroup]:
     mapping = song_names or {}
     metadata_catalog = song_metadata or {}
@@ -94,6 +131,10 @@ def scan_music_assets(
     artworks = {
         str(obj.name).casefold(): _asset_ref(obj)
         for obj in manifest.search(r"^img_general_music_jacket_.*\.png$")
+    }
+    lyrics_timelines = {
+        str(obj.name).casefold(): _asset_ref(obj)
+        for obj in manifest.search(r"^tln_live_.*\.unity3d$")
     }
 
     for obj in manifest.search(r"^sud_(?:music|bgm)_"):
@@ -182,7 +223,19 @@ def scan_music_assets(
         group.title = _song_title(mapping, group)
         group.metadata = resolve_song_metadata(metadata_catalog, group)
         group.artwork = next(
-            (artworks[name.casefold()] for name in _artwork_names(group) if name.casefold() in artworks),
+            (
+                artworks[name.casefold()]
+                for name in _artwork_names(group, song_jackets)
+                if name.casefold() in artworks
+            ),
+            None,
+        )
+        group.lyrics_timeline = next(
+            (
+                lyrics_timelines[name.casefold()]
+                for name in _lyrics_timeline_names(group)
+                if name.casefold() in lyrics_timelines
+            ),
             None,
         )
         if group.data_type in (KIND_GENERAL, KIND_CHARACTER, KIND_UNIT) and group.singing != SINGING_INST:

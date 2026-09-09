@@ -29,6 +29,8 @@ from mutagen.id3 import (
     TPUB,
     TRCK,
     TXXX,
+    SYLT,
+    USLT,
     WOAS,
 )
 from mutagen.wave import WAVE
@@ -38,6 +40,7 @@ from GkmasObjectManager.object.deobfuscate import GkmasAssetBundleDeobfuscator
 
 from app_bootstrap import component_paths
 
+from .lyrics import SyncedLyrics
 from .models import AssetRef, SongMetadata
 
 
@@ -144,9 +147,9 @@ def detect_image_mime(data: bytes) -> str:
 
 
 def _replace_id3_text(tags: ID3, frame_id: str, frame, value: str) -> None:
+    tags.delall(frame_id)
     if not value:
         return
-    tags.delall(frame_id)
     tags.add(frame(encoding=1, text=[value]))
 
 
@@ -157,6 +160,7 @@ def _update_id3(
     artist: str,
     artwork: bytes | None,
     metadata: SongMetadata | None = None,
+    lyrics: SyncedLyrics | None = None,
 ) -> None:
     tags.delall("TIT2")
     tags.delall("TPE1")
@@ -166,7 +170,7 @@ def _update_id3(
         tags.add(TPE1(encoding=1, text=[artist]))
     if metadata is not None:
         _replace_id3_text(tags, "TALB", TALB, metadata.album)
-        _replace_id3_text(tags, "TPE2", TPE2, metadata.performer)
+        _replace_id3_text(tags, "TPE2", TPE2, metadata.album_artist or metadata.performer)
         _replace_id3_text(tags, "TCOM", TCOM, metadata.composer)
         _replace_id3_text(tags, "TEXT", TEXT, metadata.lyricist)
         _replace_id3_text(tags, "TDRC", TDRC, metadata.release_date)
@@ -174,12 +178,16 @@ def _update_id3(
         _replace_id3_text(tags, "TPOS", TPOS, metadata.disc_number)
         _replace_id3_text(tags, "TPUB", TPUB, metadata.label)
         _replace_id3_text(tags, "TCOP", TCOP, metadata.copyright)
+        if not metadata.release_date:
+            for frame_id in ("TYER", "TDAT", "TIME", "TRDA", "TORY", "TDOR", "TDRL"):
+                tags.delall(frame_id)
+        tags.delall("TXXX:ARRANGER")
         if metadata.arranger:
-            tags.delall("TXXX:ARRANGER")
             tags.add(TXXX(encoding=1, desc="ARRANGER", text=[metadata.arranger]))
-        if metadata.source_url:
+        source_url = metadata.source_url or metadata.credit_source_url
+        if source_url:
             tags.delall("WOAS")
-            tags.add(WOAS(url=metadata.source_url))
+            tags.add(WOAS(url=source_url))
     if artwork is not None:
         tags.delall("APIC")
         tags.add(
@@ -191,6 +199,27 @@ def _update_id3(
                 data=artwork,
             )
         )
+    if lyrics is not None:
+        tags.delall("USLT")
+        tags.delall("SYLT")
+        tags.add(
+            USLT(
+                encoding=1,
+                lang="jpn",
+                desc="Gakumas Live Timeline",
+                text=lyrics.plain_text,
+            )
+        )
+        tags.add(
+            SYLT(
+                encoding=1,
+                lang="jpn",
+                format=2,
+                type=1,
+                desc="Gakumas Live Timeline",
+                text=[(line.text, line.start_ms) for line in lyrics.lines],
+            )
+        )
 
 
 def _write_wav_id3(
@@ -200,6 +229,7 @@ def _write_wav_id3(
     artist: str,
     artwork: bytes | None,
     metadata: SongMetadata | None,
+    lyrics: SyncedLyrics | None,
 ) -> bytes:
     stream = io.BytesIO(data)
     try:
@@ -212,6 +242,7 @@ def _write_wav_id3(
             artist=artist,
             artwork=artwork,
             metadata=metadata,
+            lyrics=lyrics,
         )
         wave.save(stream, v2_version=3)
         return stream.getvalue()
@@ -279,6 +310,7 @@ def write_flac_tags(
     artist: str,
     artwork: bytes | None,
     metadata: SongMetadata | None = None,
+    lyrics: SyncedLyrics | None = None,
 ) -> bytes:
     if not data.startswith(b"fLaC"):
         raise AudioConversionError("FLACヘッダーを確認できません")
@@ -292,7 +324,7 @@ def write_flac_tags(
         if metadata is not None:
             official_fields = {
                 "album": metadata.album,
-                "albumartist": metadata.performer,
+                "albumartist": metadata.album_artist or metadata.performer,
                 "composer": metadata.composer,
                 "lyricist": metadata.lyricist,
                 "arranger": metadata.arranger,
@@ -301,11 +333,26 @@ def write_flac_tags(
                 "discnumber": metadata.disc_number,
                 "organization": metadata.label,
                 "copyright": metadata.copyright,
-                "website": metadata.source_url,
+                "website": metadata.source_url or metadata.credit_source_url,
             }
             for key, value in official_fields.items():
                 if value:
                     audio[key] = [value]
+                elif key in audio:
+                    del audio[key]
+            omitted_aliases = []
+            if not metadata.release_date:
+                omitted_aliases.extend(("year", "originaldate", "originalyear", "releasedate"))
+            if not metadata.track_number:
+                omitted_aliases.extend(("track", "tracktotal", "totaltracks"))
+            if not metadata.disc_number:
+                omitted_aliases.extend(("disc", "disctotal", "totaldiscs"))
+            for key in omitted_aliases:
+                if key in audio:
+                    del audio[key]
+        if lyrics is not None:
+            audio["lyrics"] = [lyrics.plain_text]
+            audio["syncedlyrics"] = [lyrics.lrc_text]
         if artwork is not None:
             audio.clear_pictures()
             picture = Picture()
@@ -351,6 +398,7 @@ def write_wav_info_tags(
     artist: str,
     artwork: bytes | None = None,
     metadata: SongMetadata | None = None,
+    lyrics: SyncedLyrics | None = None,
 ) -> bytes:
     """Set common RIFF/ID3 tags while preserving unrelated metadata."""
 
@@ -368,9 +416,8 @@ def write_wav_info_tags(
         b"IPUB": metadata.label if metadata else "",
         b"ICOP": metadata.copyright if metadata else "",
     }
-    replaced_info_ids = {b"INAM", b"IART"} | {
-        key for key, value in official_info.items() if value
-    }
+    # Supplied metadata is authoritative, including deliberately empty fields.
+    replaced_info_ids = {b"INAM", b"IART"} | (set(official_info) if metadata else set())
     for chunk_id, payload, raw in _iter_riff_chunks(data, 12, len(data)):
         if chunk_id == b"LIST" and len(payload) >= 4 and payload[:4] == b"INFO":
             for info_id, _info_payload, info_raw in _iter_riff_chunks(payload, 4, len(payload)):
@@ -412,13 +459,18 @@ def write_wav_info_tags(
                 break
             cursor += 8 + chunk_size + (chunk_size & 1)
     output = bytes(result)
-    if artwork is not None or (metadata is not None and metadata.has_official_info):
+    if (
+        artwork is not None
+        or (metadata is not None and metadata.has_official_info)
+        or lyrics is not None
+    ):
         output = _write_wav_id3(
             output,
             title=title,
             artist=artist,
             artwork=artwork,
             metadata=metadata,
+            lyrics=lyrics,
         )
     return output
 
@@ -678,6 +730,7 @@ def convert_wav_to_flac(
     artist: str,
     artwork: bytes | None,
     metadata: SongMetadata | None = None,
+    lyrics: SyncedLyrics | None = None,
 ) -> bytes:
     """Losslessly encode decoded PCM WAV data as tagged FLAC."""
 
@@ -724,6 +777,7 @@ def convert_wav_to_flac(
         artist=artist,
         artwork=artwork,
         metadata=metadata,
+        lyrics=lyrics,
     )
 
 

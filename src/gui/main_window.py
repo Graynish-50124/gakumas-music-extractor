@@ -59,6 +59,12 @@ from core.models import (
     SongMetadata,
 )
 from core.scanner import filter_groups, scan_music_assets
+from core.song_metadata import (
+    EXPORT_ALBUM_ARTIST,
+    export_album,
+    export_artist,
+    export_title,
+)
 from gui.extraction_dialog import ExtractionDialog
 from gui.settings_dialog import SettingsDialog
 
@@ -194,11 +200,13 @@ class ScanWorker(QObject):
         settings: AppSettings,
         song_names: dict[str, str],
         song_metadata: dict[str, SongMetadata],
+        song_jackets: dict[str, str],
     ):
         super().__init__()
         self.settings = settings
         self.song_names = song_names
         self.song_metadata = song_metadata
+        self.song_jackets = song_jackets
 
     @Slot()
     def run(self) -> None:
@@ -211,9 +219,14 @@ class ScanWorker(QObject):
                 online_fallback=self.settings.online_fallback,
             )
             self.log.emit(f"Manifest復号・解析成功: Revision {info.revision}")
-            groups = scan_music_assets(manifest, self.song_names, self.song_metadata)
+            groups = scan_music_assets(
+                manifest, self.song_names, self.song_metadata, self.song_jackets
+            )
             self.log.emit(f"音楽アセットをグループ化: {len(groups):,}件")
             self.log.emit(f"アルバムアート対応: {sum(group.has_artwork for group in groups):,}件")
+            self.log.emit(
+                f"同期歌詞タイムライン対応: {sum(group.has_synced_lyrics for group in groups):,}件"
+            )
             self.log.emit(
                 f"正式楽曲情報対応: {sum(group.metadata.has_official_info for group in groups):,}件"
             )
@@ -268,7 +281,7 @@ class ExtractionWorker(QObject):
 
 class MainWindow(QMainWindow):
     COLUMNS = (
-        "選択", "曲ID", "曲名", "作曲", "収録作品", "キャラクター", "種類", "歌唱", "バージョン",
+        "選択", "曲ID", "曲名", "作曲", "収録作品（参考）", "キャラクター", "種類", "歌唱", "バージョン",
         "短縮版", "AWB", "MP3", "ACB", "Live", "ジャケット",
     )
 
@@ -286,6 +299,7 @@ class MainWindow(QMainWindow):
         self.characters = self.store.load_mapping("characters.json")
         self.song_names = self.store.load_mapping("song_names.json")
         self.song_metadata = self.store.load_song_metadata()
+        self.song_jackets = self.store.load_mapping("song_jackets.json")
         self.scan_result: ScanResult | None = None
         self.checked_keys: set[str] = set()
         self._populating = False
@@ -510,11 +524,14 @@ class MainWindow(QMainWindow):
         self.characters = self.store.load_mapping("characters.json")
         self.song_names = self.store.load_mapping("song_names.json")
         self.song_metadata = self.store.load_song_metadata()
+        self.song_jackets = self.store.load_mapping("song_jackets.json")
         self._set_busy(True, "Manifestをスキャン中...")
         self.progress_bar.setRange(0, 0)
         self.append_log("ローカルoctocacheevaiを再検出")
         thread = QThread(self)
-        worker = ScanWorker(self.settings, self.song_names, self.song_metadata)
+        worker = ScanWorker(
+            self.settings, self.song_names, self.song_metadata, self.song_jackets
+        )
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
         worker.log.connect(self.append_log)
@@ -545,6 +562,8 @@ class MainWindow(QMainWindow):
         self.append_log(f"短縮版を識別: {short_count:,}件")
         metadata_count = sum(group.metadata.has_official_info for group in result.groups)
         self.append_log(f"正式楽曲情報: {metadata_count:,} / {len(result.groups):,}件")
+        synced_count = sum(group.has_synced_lyrics for group in result.groups)
+        self.append_log(f"同期歌詞対応ライブ: {synced_count:,}件")
         self._rebuild_character_filter()
         self.refresh_table()
         self.progress_bar.setRange(0, 100)
@@ -579,6 +598,8 @@ class MainWindow(QMainWindow):
     @Slot()
     def refresh_table(self) -> None:
         groups = self._visible_groups()
+        # Hidden checks must not survive a filter change and leak into exports.
+        self.checked_keys.intersection_update(group.key for group in groups)
         self._last_check_row = None
         total = len(self.scan_result.groups) if self.scan_result else 0
         self.result_count_label.setText(f"表示: {len(groups):,} / {total:,}件")
@@ -602,7 +623,7 @@ class MainWindow(QMainWindow):
             )
             values = (
                 group.internal_id,
-                group.title or "—",
+                export_title(group),
                 group.metadata.composer or "—",
                 group.metadata.album or "—",
                 character,
@@ -801,9 +822,14 @@ class MainWindow(QMainWindow):
             if group.artwork
             else "なし"
         )
+        synced_lyrics = (
+            group.lyrics_timeline.name if group.lyrics_timeline else "なし（推測では付与しません）"
+        )
         live = "\n".join(group.related_live_keys) or "なし"
         metadata = group.metadata
+        output_artist = export_artist(group, self.characters)
         official = (
+            f"正式トラック名: {metadata.track_title or group.title or '未確認'}\n"
             f"歌唱（公式表記）: {metadata.performer or '未確認'}\n"
             f"作詞: {metadata.lyricist or '未確認'}\n"
             f"作曲: {metadata.composer or '未確認'}\n"
@@ -818,9 +844,14 @@ class MainWindow(QMainWindow):
         box.setText(f"{group.title or group.internal_id}\n{group.data_type} / {group.singing} / {group.version}")
         short_label = "はい" if group.is_short_version else ("対象外" if group.data_type == KIND_BGM else "いいえ")
         box.setInformativeText(
-            f"短縮版: {short_label}\n\n利用可能データ:\n{assets}"
-            f"\n\n正式楽曲情報:\n{official}"
+            f"短縮版: {short_label}\n"
+            f"出力する曲名: {export_title(group)}\n"
+            f"出力するアルバム名: {export_album(group, output_artist)}\n"
+            f"アルバムアーティスト: {EXPORT_ALBUM_ARTIST}\n"
+            f"発売日・曲順・ディスク番号: 書き込まない\n\n利用可能データ:\n{assets}"
+            f"\n\n公式楽曲情報（参考）:\n{official}"
             f"\n\nアルバムアート:\n{artwork}\n\n関連ライブ:\n{live}"
+            f"\n\n同期歌詞タイムライン:\n{synced_lyrics}"
         )
         box.exec()
 
@@ -829,20 +860,27 @@ class MainWindow(QMainWindow):
         if not self.scan_result:
             QMessageBox.information(self, "Manifest未読込", "先にManifestをスキャンしてください。")
             return
-        selected = [group for group in self.scan_result.groups if group.key in self.checked_keys]
+        selected = self._selected_visible_groups()
         if not selected:
             QMessageBox.information(self, "曲を選択", "抽出する曲をチェックしてください。")
             return
         dialog = ExtractionDialog(len(selected), self.settings, self)
+        dialog.live.setEnabled(any(
+            group.data_type != KIND_LIVE and group.related_live_keys for group in selected
+        ))
         if dialog.exec() != QDialog.Accepted:
             return
         self._start_extraction(selected, dialog.options())
+
+    def _selected_visible_groups(self) -> list[SongGroup]:
+        return [group for group in self._visible_groups() if group.key in self.checked_keys]
 
     def _start_extraction(self, selected: list[SongGroup], options: ExtractionOptions) -> None:
         if not self.scan_result or self._extract_thread:
             return
         self.settings.output_dir = str(options.output_dir)
         self.settings.filename_format = options.filename_format
+        self.settings.folder_structure = list(options.folder_structure)
         self.store.save_settings(self.settings)
         self._set_busy(True, "抽出を開始します...")
         self.cancel_button.show()
@@ -949,6 +987,7 @@ class MainWindow(QMainWindow):
         self.characters = self.store.load_mapping("characters.json")
         self.song_names = self.store.load_mapping("song_names.json")
         self.song_metadata = self.store.load_song_metadata()
+        self.song_jackets = self.store.load_mapping("song_jackets.json")
         self.apply_theme(self.settings.theme)
         new_scan_values = (
             self.settings.game_data_dir,

@@ -33,6 +33,23 @@ VALID_FILENAME_FORMATS = {
     FILENAME_TITLE,
 }
 
+FOLDER_ARTIST = "artist"
+FOLDER_ALBUM = "album"
+FOLDER_ALBUM_ARTIST = "album_artist"
+FOLDER_COMPOSER = "composer"
+FOLDER_LYRICIST = "lyricist"
+FOLDER_ARRANGER = "arranger"
+FOLDER_RELEASE_YEAR = "release_year"
+METADATA_FOLDER_FIELDS = (
+    FOLDER_ARTIST,
+    FOLDER_ALBUM,
+    FOLDER_ALBUM_ARTIST,
+    FOLDER_COMPOSER,
+    FOLDER_LYRICIST,
+    FOLDER_ARRANGER,
+    FOLDER_RELEASE_YEAR,
+)
+
 
 @dataclass(frozen=True)
 class ManifestCandidate:
@@ -81,6 +98,7 @@ class SongGroup:
     metadata: SongMetadata = field(default_factory=lambda: SongMetadata())
     assets: dict[str, AssetRef] = field(default_factory=dict)
     artwork: AssetRef | None = None
+    lyrics_timeline: AssetRef | None = None
     related_live_keys: list[str] = field(default_factory=list)
 
     @property
@@ -97,9 +115,15 @@ class SongGroup:
         return self.artwork is not None
 
     @property
+    def has_synced_lyrics(self) -> bool:
+        """Return whether a matching in-game live timeline was identified."""
+        return self.data_type == KIND_LIVE and self.lyrics_timeline is not None
+
+    @property
     def search_text(self) -> str:
         names = " ".join(asset.name for asset in self.assets.values())
         artwork_name = self.artwork.name if self.artwork else ""
+        timeline_name = self.lyrics_timeline.name if self.lyrics_timeline else ""
         return " ".join(
             (
                 self.internal_id,
@@ -111,6 +135,8 @@ class SongGroup:
                 self.title,
                 self.metadata.search_text,
                 artwork_name,
+                timeline_name,
+                "同期歌詞あり" if self.has_synced_lyrics else "",
                 "短縮版" if self.is_short_version else "通常版",
                 names,
             )
@@ -121,7 +147,9 @@ class SongGroup:
 class SongMetadata:
     """Officially sourced music credits and release information."""
 
+    track_title: str = ""
     performer: str = ""
+    album_artist: str = ""
     lyricist: str = ""
     composer: str = ""
     arranger: str = ""
@@ -139,6 +167,7 @@ class SongMetadata:
     def has_official_info(self) -> bool:
         return any(
             (
+                self.track_title,
                 self.performer,
                 self.lyricist,
                 self.composer,
@@ -156,6 +185,7 @@ class SongMetadata:
     def search_text(self) -> str:
         return " ".join(
             (
+                self.track_title,
                 self.performer,
                 self.lyricist,
                 self.composer,
@@ -177,17 +207,19 @@ class ScanResult:
 @dataclass
 class ExtractionOptions:
     output_dir: Path
-    save_wav: bool = True
-    save_flac: bool = False
+    save_wav: bool = False
+    save_flac: bool = True
     normalize_loudness: bool = True
-    save_awb: bool = True
+    save_awb: bool = False
     save_mp3: bool = False
     save_acb: bool = False
     embed_artwork: bool = True
     embed_official_metadata: bool = True
+    embed_synced_lyrics: bool = True
     save_artwork: bool = False
     include_live: bool = False
     filename_format: str = FILENAME_TITLE_CHARACTER
+    folder_structure: list[str] = field(default_factory=list)
 
 
 ProgressCallback = Callable[[int, str], None]

@@ -127,6 +127,7 @@ def run_scan(args: argparse.Namespace) -> int:
         manifest,
         store.load_mapping("song_names.json"),
         store.load_song_metadata(),
+        store.load_mapping("song_jackets.json"),
     )
     kinds = Counter(group.data_type for group in groups)
     hrnm_018 = [
@@ -138,7 +139,7 @@ def run_scan(args: argparse.Namespace) -> int:
     live_018 = [
         group
         for group in groups
-        if group.internal_id == "all-018"
+        if group.internal_id == "all-010"
         and group.character_id == "hrnm"
         and group.data_type == "ライブ"
     ]
@@ -191,6 +192,7 @@ def run_acceptance_test(args: argparse.Namespace) -> int:
 
     from mutagen.flac import FLAC
     from mutagen.id3 import ID3
+    from mutagen.wave import WAVE
 
     from core.audio import (
         measure_wav_loudness,
@@ -203,7 +205,7 @@ def run_acceptance_test(args: argparse.Namespace) -> int:
     from core.config import ConfigStore
     from core.extractor import ExtractionEngine
     from core.manifest import load_preferred_manifest
-    from core.models import ExtractionOptions
+    from core.models import KIND_BGM, KIND_LIVE, FOLDER_ALBUM, FOLDER_ARTIST, ExtractionOptions
     from core.scanner import scan_music_assets
 
     manifest, info = load_preferred_manifest(
@@ -217,11 +219,12 @@ def run_acceptance_test(args: argparse.Namespace) -> int:
         manifest,
         store.load_mapping("song_names.json"),
         store.load_song_metadata(),
+        store.load_mapping("song_jackets.json"),
     )
     general = next(
         group
         for group in groups
-        if group.internal_id == "all-018"
+        if group.internal_id == "all-010"
         and group.character_id == "hrnm"
         and group.data_type == "通常楽曲"
         and group.singing == "歌入り"
@@ -229,9 +232,23 @@ def run_acceptance_test(args: argparse.Namespace) -> int:
     live = next(
         group
         for group in groups
-        if group.internal_id == "all-018"
+        if group.internal_id == "all-010"
         and group.character_id == "hrnm"
         and group.data_type == "ライブ"
+        and group.version == "true-001"
+    )
+    character_live = next(
+        group
+        for group in groups
+        if group.internal_id == "amao-001"
+        and group.data_type == KIND_LIVE
+        and group.version == "true-001"
+    )
+    unit_live = next(
+        group
+        for group in groups
+        if group.internal_id == "unit-001"
+        and group.data_type == KIND_LIVE
         and group.version == "true-001"
     )
     output = Path(args.output).expanduser().resolve()
@@ -248,16 +265,23 @@ def run_acceptance_test(args: argparse.Namespace) -> int:
             save_acb=False,
             save_artwork=True,
             include_live=True,
+            folder_structure=[FOLDER_ARTIST, FOLDER_ALBUM],
         ),
     )
-    general_awb = output / f"{general.title}＿姫崎莉波.awb"
-    general_wav = output / f"{general.title}＿姫崎莉波.wav"
-    general_flac = output / f"{general.title}＿姫崎莉波.flac"
-    general_mp3 = output / f"{general.title}＿姫崎莉波.mp3"
-    live_wav = output / f"{live.title}＿姫崎莉波［ライブ］.wav"
-    live_flac = output / f"{live.title}＿姫崎莉波［ライブ］.flac"
-    general_artwork = output / f"{general.title}＿姫崎莉波.png"
-    live_artwork = output / f"{live.title}＿姫崎莉波［ライブ］.png"
+    general_tag_title = general.title
+    live_tag_title = f"{live.title}[ライブ]"
+    general_tag_album = "姫崎莉波"
+    live_tag_album = "姫崎莉波[ライブ]"
+    general_output = output / "姫崎莉波" / general_tag_album
+    live_output = output / "姫崎莉波" / live_tag_album
+    general_awb = general_output / f"{general.title}＿姫崎莉波.awb"
+    general_wav = general_output / f"{general.title}＿姫崎莉波.wav"
+    general_flac = general_output / f"{general.title}＿姫崎莉波.flac"
+    general_mp3 = general_output / f"{general.title}＿姫崎莉波.mp3"
+    live_wav = live_output / f"{live.title}＿姫崎莉波［ライブ］.wav"
+    live_flac = live_output / f"{live.title}＿姫崎莉波［ライブ］.flac"
+    general_artwork = general_output / f"{general.title}＿姫崎莉波.png"
+    live_artwork = live_output / f"{live.title}＿姫崎莉波［ライブ］.png"
     general_wav_data = general_wav.read_bytes() if general_wav.exists() else b""
     general_flac_data = general_flac.read_bytes() if general_flac.exists() else b""
     general_mp3_data = general_mp3.read_bytes() if general_mp3.exists() else b""
@@ -278,31 +302,82 @@ def run_acceptance_test(args: argparse.Namespace) -> int:
     general_mp3_tags = ID3(general_mp3) if general_mp3.exists() else None
     general_flac_file = FLAC(general_flac) if general_flac.exists() else None
     live_flac_file = FLAC(live_flac) if live_flac.exists() else None
+    general_wav_id3 = WAVE(general_wav).tags if general_wav.exists() else None
+    live_wav_id3 = WAVE(live_wav).tags if live_wav.exists() else None
+    live_synced = live_wav_id3.getall("SYLT") if live_wav_id3 is not None else []
     with wave.open(io.BytesIO(general_wav_data)) as stream:
         general_wav_pcm = (stream.getframerate(), stream.getnchannels(), stream.getnframes())
     with wave.open(io.BytesIO(live_wav_data)) as stream:
         live_wav_pcm = (stream.getframerate(), stream.getnchannels(), stream.getnframes())
     general_loudness = measure_wav_loudness(general_wav_data)
     live_loudness = measure_wav_loudness(live_wav_data)
+    live_only_dir = output / "live-only"
+    live_only_written = engine.extract(
+        [live], groups,
+        ExtractionOptions(output_dir=live_only_dir, include_live=True, normalize_loudness=False),
+    )
     checks = {
+        "live_only_default_flac_no_general": (
+            live_only_written == [live_only_dir / f"{live.title}＿姫崎莉波［ライブ］.flac"]
+            and len(list(live_only_dir.iterdir())) == 1
+        ),
+        "all_music_titles_valid": all(
+            group.title for group in groups if group.data_type != KIND_BGM
+        ),
+        "character_live_exact_artwork": (
+            character_live.artwork is not None
+            and character_live.artwork.name
+            == "img_general_music_jacket_char-amao-001.png"
+        ),
+        "unit_live_title_and_artwork": (
+            unit_live.title == "雨上がりのアイリス"
+            and unit_live.artwork is not None
+            and unit_live.artwork.name
+            == "img_general_music_jacket_unit-reiris-001.png"
+        ),
+        "bgm_has_no_guessed_artwork": all(
+            group.artwork is None for group in groups if group.data_type == KIND_BGM
+        ),
+        "metadata_folders": (
+            general_output.is_dir()
+            and live_output.is_dir()
+            and all(path.is_relative_to(output / "姫崎莉波") for path in written)
+        ),
         "general_awb": general_awb.exists() and general_awb.read_bytes()[:4] == b"AFS2",
         "general_wav": general_wav.exists() and general_wav.read_bytes()[:4] in {b"RIFF", b"RF64"},
         "general_flac": general_flac_data.startswith(b"fLaC"),
         "general_mp3": general_mp3_data.startswith(b"ID3"),
         "live_true_wav": live_wav.exists() and live_wav.read_bytes()[:4] in {b"RIFF", b"RF64"},
         "live_true_flac": live_flac_data.startswith(b"fLaC"),
-        "general_wav_title": general_tags.get("INAM") == general.title,
+        "general_wav_title": general_tags.get("INAM") == general_tag_title,
         "general_wav_artist": general_tags.get("IART") == "姫崎莉波",
         "general_wav_artist_cp932": (
             "姫崎莉波".encode("cp932") in general_wav_data
             and "姫崎莉波".encode("utf-8") not in general_wav_data
         ),
-        "live_wav_title": live_tags.get("INAM") == live.title,
+        "live_wav_title": live_tags.get("INAM") == live_tag_title,
         "live_wav_artist": live_tags.get("IART") == "姫崎莉波",
-        "general_flac_title": general_flac_tags.get("title") == general.title,
+        "general_flac_title": general_flac_tags.get("title") == general_tag_title,
         "general_flac_artist": general_flac_tags.get("artist") == "姫崎莉波",
-        "live_flac_title": live_flac_tags.get("title") == live.title,
+        "live_flac_title": live_flac_tags.get("title") == live_tag_title,
         "live_flac_artist": live_flac_tags.get("artist") == "姫崎莉波",
+        "general_has_no_inferred_synced_lyrics": (
+            general_wav_id3 is None
+            or (
+                not general_wav_id3.getall("SYLT")
+                and "syncedlyrics" not in general_flac_tags
+            )
+        ),
+        "live_wav_synced_lyrics": (
+            len(live_synced) == 1
+            and len(live_synced[0].text) == 12
+            and live_synced[0].text[0][1] == 19_300
+            and bool(live_wav_id3.getall("USLT"))
+        ),
+        "live_flac_synced_lyrics": (
+            live_flac_tags.get("syncedlyrics", "").startswith("[00:19.300]")
+            and len(live_flac_tags.get("lyrics", "").splitlines()) == 12
+        ),
         "general_artwork_png": general_artwork_data.startswith(b"\x89PNG\r\n\x1a\n"),
         "live_artwork_png": live_artwork_data.startswith(b"\x89PNG\r\n\x1a\n"),
         "general_wav_embedded_artwork": general_embedded_artwork == general_artwork_data,
@@ -340,17 +415,41 @@ def run_acceptance_test(args: argparse.Namespace) -> int:
             -14.15 <= live_loudness.integrated_lufs <= -13.85
             and live_loudness.true_peak_dbtp <= -0.9
         ),
-        "general_wav_official_album": general_tags.get("IPRD") == general.metadata.album,
+        "general_wav_artist_album": general_tags.get("IPRD") == general_tag_album,
+        "live_wav_artist_album": live_tags.get("IPRD") == live_tag_album,
         "general_wav_official_composer": general_tags.get("IMUS") == general.metadata.composer,
-        "general_mp3_official_album": (
+        "general_mp3_artist_album": (
             general_mp3_tags is not None
-            and str(general_mp3_tags.get("TALB", "")) == general.metadata.album
+            and str(general_mp3_tags.get("TALB", "")) == general_tag_album
         ),
-        "general_flac_official_album": (
-            general_flac_tags.get("album") == general.metadata.album
+        "general_mp3_export_tags": (
+            general_mp3_tags is not None
+            and str(general_mp3_tags.get("TIT2", "")) == general_tag_title
+            and str(general_mp3_tags.get("TPE1", "")) == "姫崎莉波"
+            and str(general_mp3_tags.get("TPE2", "")) == "学園アイドルマスター"
+            and not any(general_mp3_tags.getall(key) for key in ("TRCK", "TPOS", "TDRC"))
+        ),
+        "general_flac_artist_album": (
+            general_flac_tags.get("album") == general_tag_album
         ),
         "general_flac_official_composer": (
             general_flac_tags.get("composer") == general.metadata.composer
+        ),
+        "flac_albumartist_no_release_fields": all(
+            tags.get("albumartist") == "学園アイドルマスター"
+            and not {"tracknumber", "discnumber", "date"}.intersection(tags)
+            for tags in (general_flac_tags, live_flac_tags)
+        ),
+        "wav_albumartist_no_release_fields": all(
+            tags is not None
+            and str(tags.get("TPE2", "")) == "学園アイドルマスター"
+            and not any(tags.getall(key) for key in ("TRCK", "TPOS", "TDRC"))
+            for tags in (general_wav_id3, live_wav_id3)
+        ) and all(
+            not {"ICRD", "ITRK"}.intersection(tags) for tags in (general_tags, live_tags)
+        ),
+        "live_flac_artist_album": (
+            live_flac_tags.get("album") == live_tag_album
         ),
     }
     payload = {

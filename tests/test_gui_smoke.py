@@ -11,12 +11,14 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QCheckBox
+from PySide6.QtWidgets import QApplication, QCheckBox, QDialog
 
 from core.config import AppSettings, ConfigStore
 from core.models import (
     DEFAULT_FILTER_TYPES,
     FILENAME_TITLE_CHARACTER,
+    FOLDER_ALBUM,
+    FOLDER_ARTIST,
     KIND_BGM,
     KIND_GENERAL,
     KIND_LIVE,
@@ -54,13 +56,19 @@ def test_extraction_dialog_uses_new_filename_default() -> None:
     assert dialog.filename_format.currentData() == FILENAME_TITLE_CHARACTER
     assert dialog.filename_format.count() == 3
     assert dialog.flac.text() == "FLAC（WAVから変換）"
-    assert not dialog.flac.isChecked()
+    assert dialog.flac.isChecked()
+    assert not dialog.wav.isChecked()
+    assert not dialog.awb.isChecked()
+    assert dialog.flac.parentWidget().layout().indexOf(dialog.flac) == 0
     assert dialog.artwork.isChecked()
     assert not dialog.artwork_file.isChecked()
     assert dialog.official_metadata.isChecked()
+    assert dialog.synced_lyrics.isChecked()
     assert dialog.normalize_loudness.isChecked()
     assert dialog.options().normalize_loudness
     assert dialog.options().embed_official_metadata
+    assert dialog.options().embed_synced_lyrics
+    assert dialog.options().folder_structure == []
     assert all("曲名マッピングが" not in item.text() for item in dialog.findChildren(QCheckBox))
     dialog.close()
     app.processEvents()
@@ -69,13 +77,23 @@ def test_extraction_dialog_uses_new_filename_default() -> None:
 def test_settings_dialog_persists_extraction_defaults(tmp_path) -> None:
     app = QApplication.instance() or QApplication([])
     store = ConfigStore(tmp_path / "config")
-    dialog = SettingsDialog(AppSettings(default_flac=True), store)
+    dialog = SettingsDialog(
+        AppSettings(
+            default_flac=True,
+            folder_structure=[FOLDER_ARTIST, FOLDER_ALBUM],
+        ),
+        store,
+    )
     assert dialog.flac.text() == "FLAC（WAVから変換）"
     assert dialog.flac.isChecked()
+    defaults_layout = dialog.flac.parentWidget().layout()
+    assert defaults_layout.indexOf(dialog.flac) < defaults_layout.indexOf(dialog.wav)
     assert dialog.result_settings().default_flac
     assert not dialog.result_settings().default_artwork_file
     assert dialog.result_settings().default_official_metadata
+    assert dialog.result_settings().default_synced_lyrics
     assert dialog.result_settings().default_normalize_loudness
+    assert dialog.result_settings().folder_structure == [FOLDER_ARTIST, FOLDER_ALBUM]
     dialog.close()
     app.processEvents()
 
@@ -150,6 +168,63 @@ def test_selection_cell_hit_area_range_and_visible_batch(tmp_path) -> None:
     assert not window.checked_keys
     window.select_all_button.click()
     assert window.checked_keys == {group.key for group in groups}
+    window.close()
+    app.processEvents()
+
+
+@pytest.mark.parametrize("filter_kind", ["type", "search", "character", "short"])
+def test_hidden_checked_songs_cannot_leak_into_extraction(tmp_path, monkeypatch, filter_kind) -> None:
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(
+        AppSettings(auto_scan=False, filter_types=[KIND_GENERAL, KIND_LIVE]),
+        ConfigStore(tmp_path / "config"), auto_start=False,
+    )
+    normal = SongGroup("normal", "all-010", "hrnm", KIND_GENERAL, SINGING_VOCAL,
+                       "game", "normal", title="通常曲")
+    live = SongGroup("live", "all-010", "amao", KIND_LIVE, SINGING_VOCAL,
+                     "normal-001" if filter_kind == "short" else "true-001",
+                     "live", title="ライブ曲")
+    window.scan_result = SimpleNamespace(groups=[normal, live])
+    window._rebuild_character_filter()
+    window.short_filter.setCurrentIndex(0)
+    window.refresh_table()
+    window._set_visible_checks(True)
+    assert window.checked_keys == {"normal", "live"}
+    if filter_kind == "type":
+        window.type_filter.set_checked_data([KIND_LIVE])
+        window._type_filter_changed()
+    elif filter_kind == "search":
+        window.search.setText("ライブ曲")
+    elif filter_kind == "character":
+        window.character_filter.setCurrentIndex(window.character_filter.findData("amao"))
+    else:
+        window.short_filter.setCurrentIndex(2)
+    app.processEvents()
+    assert window.checked_keys == {"live"}
+    assert window._selected_visible_groups() == [live]
+    assert window.selection_label.text() == "選択: 1曲"
+    # Defense in depth: even a stale hidden key cannot enter the dialog/worker.
+    window.checked_keys.add("normal")
+    assert window._selected_visible_groups() == [live]
+    captured = {}
+
+    class AcceptedDialog(ExtractionDialog):
+        def __init__(self, count, *args):
+            super().__init__(count, *args)
+            captured["count"] = count
+
+        def exec(self):
+            captured["related_enabled"] = self.live.isEnabled()
+            return QDialog.Accepted
+
+    monkeypatch.setattr("gui.main_window.ExtractionDialog", AcceptedDialog)
+    monkeypatch.setattr(window, "_start_extraction",
+                        lambda selected, options: captured.update(selected=selected, options=options))
+    window.open_extraction()
+    assert captured["count"] == 1
+    assert captured["selected"] == [live]
+    assert not captured["related_enabled"]
+    assert captured["options"].save_flac and not captured["options"].save_wav
     window.close()
     app.processEvents()
 

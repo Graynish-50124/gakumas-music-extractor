@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 from mutagen.flac import FLAC
+from mutagen.wave import WAVE
 
 from core.config import ConfigStore
 from core.audio import (
@@ -16,8 +17,9 @@ from core.audio import (
     read_wav_info_tags,
 )
 from core.extractor import ExtractionEngine, OctoCacheResolver
+from core.lyrics import extract_synced_lyrics
 from core.manifest import load_local_manifest, select_latest_manifest
-from core.models import ExtractionOptions
+from core.models import KIND_BGM, KIND_LIVE, ExtractionOptions
 from core.scanner import scan_music_assets
 
 
@@ -33,6 +35,7 @@ def test_real_manifest_acceptance_and_cache() -> None:
         manifest,
         store.load_mapping("song_names.json"),
         store.load_song_metadata(),
+        store.load_mapping("song_jackets.json"),
     )
     group = next(
         item
@@ -55,12 +58,39 @@ def test_real_manifest_acceptance_and_cache() -> None:
     assert not live.is_short_version
     short_live = next(item for item in groups if item.data_type == "ライブ" and item.version.startswith("normal-"))
     assert short_live.is_short_version
-    named_music = [item for item in groups if item.data_type != "BGM"]
-    assert sum(bool(item.title) for item in named_music) / len(named_music) > 0.98
+    assert live.lyrics_timeline is not None
+    assert short_live.lyrics_timeline is not None
     resolver = OctoCacheResolver(OCTO_ROOT)
+    short_timeline = resolver.find(short_live.lyrics_timeline)
+    assert short_timeline is not None
+    assert extract_synced_lyrics(
+        short_live.lyrics_timeline, short_timeline.read_bytes()
+    ).lines
+    named_music = [item for item in groups if item.data_type != "BGM"]
+    assert all(item.title for item in named_music)
     assert resolver.find(group.assets["AWB"]) is not None
     assert group.artwork is not None
     assert resolver.find(group.artwork) is not None
+    character_live = next(
+        item
+        for item in groups
+        if item.data_type == KIND_LIVE
+        and item.internal_id == "amao-001"
+        and item.version == "true-001"
+    )
+    unit_live = next(
+        item
+        for item in groups
+        if item.data_type == KIND_LIVE
+        and item.internal_id == "unit-001"
+        and item.version == "true-001"
+    )
+    assert character_live.artwork
+    assert character_live.artwork.name == "img_general_music_jacket_char-amao-001.png"
+    assert unit_live.title == "雨上がりのアイリス"
+    assert unit_live.artwork
+    assert unit_live.artwork.name == "img_general_music_jacket_unit-reiris-001.png"
+    assert all(item.artwork is None for item in groups if item.data_type == KIND_BGM)
 
 
 @pytest.mark.skipif(not OCTO_ROOT.exists(), reason="学マスPC版ローカルデータなし")
@@ -71,11 +101,12 @@ def test_real_awb_and_wav_extraction(tmp_path: Path) -> None:
         manifest,
         store.load_mapping("song_names.json"),
         store.load_song_metadata(),
+        store.load_mapping("song_jackets.json"),
     )
     group = next(
         item
         for item in groups
-        if item.internal_id == "all-018"
+        if item.internal_id == "all-010"
         and item.character_id == "hrnm"
         and item.singing == "歌入り"
     )
@@ -103,15 +134,20 @@ def test_real_awb_and_wav_extraction(tmp_path: Path) -> None:
     wav_tags = read_wav_info_tags(wav.read_bytes())
     assert wav_tags["INAM"] == group.title
     assert wav_tags["IART"] == "姫崎莉波"
-    assert wav_tags["IPRD"] == group.metadata.album
+    assert wav_tags["IPRD"] == "姫崎莉波"
     assert wav_tags["IMUS"] == group.metadata.composer
     assert artwork in written and artwork.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
     assert read_wav_embedded_artwork(wav.read_bytes()) == artwork.read_bytes()
-    assert read_flac_tags(flac.read_bytes())["title"] == group.title
+    flac_tags = read_flac_tags(flac.read_bytes())
+    assert flac_tags["title"] == group.title
     assert read_flac_tags(flac.read_bytes())["artist"] == "姫崎莉波"
-    assert read_flac_tags(flac.read_bytes())["album"] == group.metadata.album
-    assert read_flac_tags(flac.read_bytes())["composer"] == group.metadata.composer
+    assert flac_tags["album"] == "姫崎莉波"
+    assert flac_tags["albumartist"] == "学園アイドルマスター"
+    assert not {"tracknumber", "discnumber", "date"}.intersection(flac_tags)
+    assert flac_tags["composer"] == group.metadata.composer
     assert read_flac_embedded_artwork(flac.read_bytes()) == artwork.read_bytes()
+    assert not WAVE(wav).tags.getall("SYLT")
+    assert "syncedlyrics" not in flac_tags
     loudness = measure_wav_loudness(wav.read_bytes())
     assert loudness.integrated_lufs == pytest.approx(-14.0, abs=0.15)
     assert loudness.true_peak_dbtp <= -0.9
@@ -132,11 +168,12 @@ def test_real_live_true_wav_extraction(tmp_path: Path) -> None:
         manifest,
         store.load_mapping("song_names.json"),
         store.load_song_metadata(),
+        store.load_mapping("song_jackets.json"),
     )
     live = next(
         item
         for item in groups
-        if item.internal_id == "all-018"
+        if item.internal_id == "all-010"
         and item.character_id == "hrnm"
         and item.data_type == "ライブ"
         and item.version == "true-001"
@@ -151,6 +188,7 @@ def test_real_live_true_wav_extraction(tmp_path: Path) -> None:
             save_flac=True,
             save_awb=False,
             save_artwork=True,
+            include_live=True,
         ),
     )
     wav = tmp_path / f"{live.title}＿姫崎莉波［ライブ］.wav"
@@ -163,12 +201,25 @@ def test_real_live_true_wav_extraction(tmp_path: Path) -> None:
         assert stream.getframerate() == 48_000
         assert stream.getnframes() > 48_000 * 60
     wav_tags = read_wav_info_tags(wav.read_bytes())
-    assert wav_tags["INAM"] == live.title
+    assert wav_tags["INAM"] == f"{live.title}[ライブ]"
     assert wav_tags["IART"] == "姫崎莉波"
-    assert wav_tags["IPRD"] == live.metadata.album
+    assert not live.metadata.album
+    assert wav_tags["IPRD"] == "姫崎莉波[ライブ]"
+    assert read_flac_tags(flac.read_bytes())["album"] == "姫崎莉波[ライブ]"
+    assert set(written) == {wav, flac, artwork}
     assert artwork in written and artwork.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
     assert read_wav_embedded_artwork(wav.read_bytes()) == artwork.read_bytes()
     assert read_flac_embedded_artwork(flac.read_bytes()) == artwork.read_bytes()
+    wav_id3 = WAVE(wav).tags
+    assert wav_id3 is not None
+    assert wav_id3.getall("USLT")
+    synced = wav_id3.getall("SYLT")
+    assert len(synced) == 1
+    assert len(synced[0].text) == 12
+    assert synced[0].text[0][1] == 19_300
+    flac_tags = read_flac_tags(flac.read_bytes())
+    assert flac_tags["syncedlyrics"].startswith("[00:19.300]")
+    assert len(flac_tags["lyrics"].splitlines()) == 12
     loudness = measure_wav_loudness(wav.read_bytes())
     assert loudness.integrated_lufs == pytest.approx(-14.0, abs=0.15)
     assert loudness.true_peak_dbtp <= -0.9
