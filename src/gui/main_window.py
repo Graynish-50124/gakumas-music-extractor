@@ -198,12 +198,14 @@ class ScanWorker(QObject):
     def __init__(
         self,
         settings: AppSettings,
+        store: ConfigStore,
         song_names: dict[str, str],
         song_metadata: dict[str, SongMetadata],
         song_jackets: dict[str, str],
     ):
         super().__init__()
         self.settings = settings
+        self.store = store
         self.song_names = song_names
         self.song_metadata = song_metadata
         self.song_jackets = song_jackets
@@ -211,6 +213,13 @@ class ScanWorker(QObject):
     @Slot()
     def run(self) -> None:
         try:
+            self.log.emit(
+                self.store.refresh_music_catalog(
+                    enabled=self.settings.online_catalog_updates
+                )
+            )
+            self.song_names = self.store.load_mapping("song_names.json")
+            self.song_jackets = self.store.load_mapping("song_jackets.json")
             self.log.emit("学マスPC版とManifestを検出中...")
             manifest, info = load_preferred_manifest(
                 octo_root=self.settings.game_data_dir or None,
@@ -530,7 +539,11 @@ class MainWindow(QMainWindow):
         self.append_log("ローカルoctocacheevaiを再検出")
         thread = QThread(self)
         worker = ScanWorker(
-            self.settings, self.song_names, self.song_metadata, self.song_jackets
+            self.settings,
+            self.store,
+            self.song_names,
+            self.song_metadata,
+            self.song_jackets,
         )
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
@@ -548,6 +561,8 @@ class MainWindow(QMainWindow):
     @Slot(object)
     def _scan_finished(self, result: ScanResult) -> None:
         self.scan_result = result
+        self.song_names = self.store.load_mapping("song_names.json")
+        self.song_jackets = self.store.load_mapping("song_jackets.json")
         self.checked_keys.clear()
         info = result.info
         self.manifest_label.setText(f"Manifest: {info.source}  •  Revision {info.revision}")
@@ -980,6 +995,7 @@ class MainWindow(QMainWindow):
             self.settings.manifest_path,
             self.settings.manifest_mode,
             self.settings.online_fallback,
+            self.settings.online_catalog_updates,
         )
         self.settings = dialog.result_settings()
         self.store.save_settings(self.settings)
@@ -994,6 +1010,7 @@ class MainWindow(QMainWindow):
             self.settings.manifest_path,
             self.settings.manifest_mode,
             self.settings.online_fallback,
+            self.settings.online_catalog_updates,
         )
         if old_scan_values != new_scan_values or self.scan_result is None:
             self.start_scan()

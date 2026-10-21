@@ -6,9 +6,13 @@ import shutil
 import sys
 import unicodedata
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import requests
+
+from .music_catalog import MUSIC_MASTER_URL, parse_music_master
 from .models import (
     DEFAULT_FILTER_TYPES,
     FILENAME_TITLE_CHARACTER,
@@ -71,6 +75,18 @@ def default_music_dir() -> Path:
     return music / "GakumasExtracted"
 
 
+def _parse_utc_datetime(value: Any) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
 @dataclass
 class AppSettings:
     game_data_dir: str = ""
@@ -92,6 +108,7 @@ class AppSettings:
     filter_types: list[str] = field(default_factory=lambda: list(DEFAULT_FILTER_TYPES))
     auto_scan: bool = True
     online_fallback: bool = True
+    online_catalog_updates: bool = True
     manifest_mode: str = "local_preferred"
     theme: str = "system"
 
@@ -117,6 +134,9 @@ class AppSettings:
 
 
 class ConfigStore:
+    _CATALOG_CACHE_VERSION = 1
+    _CATALOG_RETRY_INTERVAL = timedelta(minutes=10)
+
     def __init__(self, root: Path | None = None):
         self.root = root or app_data_dir()
         self.settings_path = self.root / "settings.json"
@@ -163,21 +183,132 @@ class ConfigStore:
         if not metadata_overrides.exists():
             metadata_overrides.write_text("{}\n", encoding="utf-8")
 
+    @property
+    def music_catalog_cache_path(self) -> Path:
+        return self.root / "music_catalog_cache.json"
+
+    def _read_music_catalog_cache(self) -> dict[str, Any]:
+        try:
+            value = json.loads(self.music_catalog_cache_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return {}
+        if not isinstance(value, dict) or value.get("version") != self._CATALOG_CACHE_VERSION:
+            return {}
+        if not isinstance(value.get("song_names"), dict) or not isinstance(
+            value.get("song_jackets"), dict
+        ):
+            return {}
+        if len(value["song_names"]) < 100 or len(value["song_jackets"]) < 100:
+            return {}
+        return value
+
+    def _write_music_catalog_cache(self, value: dict[str, Any]) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        temporary = self.music_catalog_cache_path.with_suffix(".tmp")
+        temporary.write_text(
+            json.dumps(value, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        temporary.replace(self.music_catalog_cache_path)
+
+    def refresh_music_catalog(self, enabled: bool = True) -> str:
+        """Refresh titles and exact jacket mappings without rebuilding the app."""
+
+        cache = self._read_music_catalog_cache()
+        if not enabled:
+            if cache:
+                return "最新曲名・ジャケット情報の自動更新は設定で無効です。保存済み情報を使用します"
+            return "最新曲名・ジャケット情報の自動更新は設定で無効です。同梱情報を使用します"
+
+        now = datetime.now(timezone.utc)
+        last_attempt = _parse_utc_datetime(cache.get("last_attempt_at"))
+        if last_attempt and now - last_attempt < self._CATALOG_RETRY_INTERVAL:
+            return "曲名・ジャケット情報の直近の更新結果を使用します"
+
+        headers = {"User-Agent": "GakumasMusicExtractor/1.0"}
+        if cache.get("etag"):
+            headers["If-None-Match"] = str(cache["etag"])
+        if cache.get("last_modified"):
+            headers["If-Modified-Since"] = str(cache["last_modified"])
+
+        try:
+            response = requests.get(MUSIC_MASTER_URL, headers=headers, timeout=(3, 8))
+            if response.status_code == 304 and cache:
+                cache["last_attempt_at"] = now.isoformat()
+                cache["checked_at"] = now.isoformat()
+                self._write_music_catalog_cache(cache)
+                return "最新曲名・ジャケット情報を確認しました（変更なし）"
+            response.raise_for_status()
+            if len(response.content) > 8 * 1024 * 1024:
+                raise ValueError("Musicマスターのサイズが上限を超えています")
+            names, jackets = parse_music_master(response.content)
+            updated = {
+                "version": self._CATALOG_CACHE_VERSION,
+                "source": MUSIC_MASTER_URL,
+                "checked_at": now.isoformat(),
+                "last_attempt_at": now.isoformat(),
+                "etag": response.headers.get("ETag", ""),
+                "last_modified": response.headers.get("Last-Modified", ""),
+                "song_names": names,
+                "song_jackets": jackets,
+            }
+            self._write_music_catalog_cache(updated)
+            return (
+                "最新の曲名・ジャケット情報を更新しました "
+                f"（曲名 {len(names):,}件／ジャケット {len(jackets):,}件）"
+            )
+        except Exception as exc:
+            if cache:
+                cache["last_attempt_at"] = now.isoformat()
+                try:
+                    self._write_music_catalog_cache(cache)
+                except OSError:
+                    pass
+                return f"曲名情報のオンライン更新に失敗しました。保存済み情報を使用します（{exc}）"
+            return f"曲名情報をオンラインから取得できませんでした。同梱情報を使用します（{exc}）"
+
     def load_mapping(self, name: str) -> dict[str, str]:
-        result: dict[str, str] = {}
-        for path in (bundled_root() / "config" / name, self.root / name):
-            if not path.exists():
-                continue
-            try:
-                value: Any = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(value, dict):
-                    for key, item in value.items():
-                        normalized = normalize_mapping_text(item)
-                        if normalized:
-                            result[str(key)] = normalized
-            except (OSError, ValueError, TypeError):
-                continue
+        bundled = self._read_mapping(bundled_root() / "config" / name)
+        result = dict(bundled)
+        if name in {"song_names.json", "song_jackets.json"}:
+            cache = self._read_music_catalog_cache()
+            cache_key = "song_names" if name == "song_names.json" else "song_jackets"
+            result.update(self._normalize_mapping(cache.get(cache_key, {})))
+
+        user_mapping = self._read_mapping(self.root / name)
+        if name in {"song_names.json", "song_jackets.json"}:
+            # ensure_mapping_files creates an editable copy of the bundled
+            # mapping. Treat only edits and additions as user overrides so an
+            # old copied catalog cannot mask newly downloaded game-master data.
+            result.update(
+                {
+                    key: value
+                    for key, value in user_mapping.items()
+                    if bundled.get(key) != value
+                }
+            )
+        else:
+            result.update(user_mapping)
         return result
+
+    @staticmethod
+    def _normalize_mapping(value: Any) -> dict[str, str]:
+        if not isinstance(value, dict):
+            return {}
+        result = {}
+        for key, item in value.items():
+            normalized = normalize_mapping_text(item)
+            if normalized:
+                result[str(key)] = normalized
+        return result
+
+    @classmethod
+    def _read_mapping(cls, path: Path) -> dict[str, str]:
+        try:
+            value: Any = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return {}
+        return cls._normalize_mapping(value)
 
     def load_song_metadata(self) -> dict[str, SongMetadata]:
         result: dict[str, SongMetadata] = {}

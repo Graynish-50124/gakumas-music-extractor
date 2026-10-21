@@ -233,7 +233,15 @@ def test_hidden_checked_songs_cannot_leak_into_extraction(tmp_path, monkeypatch,
 def test_main_window_async_scan_and_filter(tmp_path) -> None:
     app = QApplication.instance() or QApplication([])
     store = ConfigStore(tmp_path / "config")
-    window = MainWindow(AppSettings(auto_scan=False, online_fallback=False), store, auto_start=False)
+    window = MainWindow(
+        AppSettings(
+            auto_scan=False,
+            online_fallback=False,
+            online_catalog_updates=False,
+        ),
+        store,
+        auto_start=False,
+    )
     window.start_scan()
     deadline = time.monotonic() + 20
     while window._scan_thread is not None and time.monotonic() < deadline:

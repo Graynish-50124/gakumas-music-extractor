@@ -72,10 +72,17 @@ class SettingsDialog(QDialog):
         self.mode.setCurrentIndex(max(0, self.mode.findData(settings.manifest_mode)))
         self.online_fallback = QCheckBox("ローカル読込失敗時にオンラインPC版を試す")
         self.online_fallback.setChecked(settings.online_fallback)
+        self.online_catalog_updates = QCheckBox("最新の曲名・ジャケット情報をネットから自動更新する")
+        self.online_catalog_updates.setChecked(settings.online_catalog_updates)
+        self.online_catalog_updates.setToolTip(
+            "スキャン時にGitHubで公開されているコミュニティ保守のゲームMusicマスターを確認します。"
+            "取得した情報は保存され、次回以降はオフラインでも利用できます"
+        )
         path_form.addRow("学マスデータフォルダ", self.game_dir)
         path_form.addRow("Manifestパス（空欄で自動）", self.manifest)
         path_form.addRow("Manifest取得方法", self.mode)
         path_form.addRow("", self.online_fallback)
+        path_form.addRow("", self.online_catalog_updates)
         path_form.addRow("デフォルト出力先", self.output)
         tabs.addTab(paths_tab, "パス / Manifest")
 
@@ -152,8 +159,9 @@ class SettingsDialog(QDialog):
         mapping_layout.addWidget(
             QLabel(
                 "characters.json、song_names.json、song_metadata.json は設定フォルダにあります。\n"
+                "music_catalog_cache.jsonには最新の曲名・ジャケット情報が保存されます。\n"
                 "正式情報は同梱カタログを使用し、song_metadata.jsonで項目単位に上書きできます。\n"
-                "未知情報は推測せず、公式に確認できた値だけを表示・書き込みします。"
+                "ユーザーが追加・編集した曲名マッピングは自動更新内容より優先されます。"
             )
         )
         open_button = QPushButton("マッピング設定フォルダを開く")
@@ -196,6 +204,7 @@ class SettingsDialog(QDialog):
             filter_types=list(self.settings.filter_types),
             auto_scan=self.auto_scan.isChecked(),
             online_fallback=self.online_fallback.isChecked(),
+            online_catalog_updates=self.online_catalog_updates.isChecked(),
             manifest_mode=str(self.mode.currentData()),
             theme=str(self.theme.currentData()),
         )

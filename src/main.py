@@ -5,6 +5,7 @@ import io
 import json
 import os
 import sys
+import tempfile
 import traceback
 import wave
 from collections import Counter
@@ -117,6 +118,9 @@ def run_scan(args: argparse.Namespace) -> int:
 
     store = ConfigStore()
     store.ensure_mapping_files()
+    catalog_update = store.refresh_music_catalog(
+        enabled=store.load_settings().online_catalog_updates
+    )
     manifest, info = load_preferred_manifest(
         octo_root=args.game_data_dir or None,
         manifest_path=args.manifest or None,
@@ -144,6 +148,7 @@ def run_scan(args: argparse.Namespace) -> int:
         and group.data_type == "ライブ"
     ]
     payload = {
+        "music_catalog_update": catalog_update,
         "source": info.source,
         "revision": info.revision,
         "updated_at": info.updated_at.isoformat() if info.updated_at else None,
@@ -214,13 +219,16 @@ def run_acceptance_test(args: argparse.Namespace) -> int:
         mode="local_preferred",
         online_fallback=False,
     )
-    store = ConfigStore()
-    groups = scan_music_assets(
-        manifest,
-        store.load_mapping("song_names.json"),
-        store.load_song_metadata(),
-        store.load_mapping("song_jackets.json"),
-    )
+    with tempfile.TemporaryDirectory(prefix="GakumasMusicExtractor-acceptance-") as config_dir:
+        store = ConfigStore(Path(config_dir))
+        store.ensure_mapping_files()
+        catalog_update = store.refresh_music_catalog(enabled=True)
+        groups = scan_music_assets(
+            manifest,
+            store.load_mapping("song_names.json"),
+            store.load_song_metadata(),
+            store.load_mapping("song_jackets.json"),
+        )
     general = next(
         group
         for group in groups
@@ -451,11 +459,20 @@ def run_acceptance_test(args: argparse.Namespace) -> int:
         "live_flac_artist_album": (
             live_flac_tags.get("album") == live_tag_album
         ),
+        "dynamic_catalog_agitato_title_and_jacket": any(
+            group.internal_id == "all-019"
+            and group.character_id == "kllj"
+            and group.title == "Agitato"
+            and group.artwork is not None
+            and group.artwork.name == "img_general_music_jacket_all-kllj-019.png"
+            for group in groups
+        ),
     }
     payload = {
         "ok": all(checks.values()),
         "source": info.source,
         "revision": info.revision,
+        "music_catalog_update": catalog_update,
         "checks": checks,
         "loudness": {
             "general_lufs": general_loudness.integrated_lufs,
