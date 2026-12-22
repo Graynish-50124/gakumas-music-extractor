@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import threading
 import traceback
+import io
 from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QModelIndex, QObject, QThread, QTimer, Qt, QUrl, Signal, Slot
+from mutagen.mp3 import MP3
+
+from PySide6.QtCore import QCollator, QEvent, QLocale, QModelIndex, QObject, QThread, QTimer, Qt, QUrl, Signal, Slot
 from PySide6.QtGui import (
     QCloseEvent,
     QDesktopServices,
@@ -41,7 +44,8 @@ from PySide6.QtWidgets import (
 )
 
 from core.config import AppSettings, ConfigStore
-from core.extractor import ExtractionCancelled, ExtractionEngine
+from core.extractor import ExtractionCancelled, ExtractionEngine, OctoCacheResolver
+from core.audio import decode_game_audio_to_wav
 from core.manifest import ManifestError, load_preferred_manifest
 from core.models import (
     KIND_BGM,
@@ -59,6 +63,8 @@ from core.models import (
     SongMetadata,
 )
 from core.scanner import filter_groups, scan_music_assets
+from core.song_sort import SORT_OPTIONS, sort_groups
+from core.song_sort_cache import SongSortCache, wav_duration
 from core.song_metadata import (
     EXPORT_ALBUM_ARTIST,
     export_album,
@@ -288,6 +294,44 @@ class ExtractionWorker(QObject):
         self.cancel_event.set()
 
 
+class DurationWorker(QObject):
+    finished = Signal(object)
+
+    def __init__(self, groups, octo_root, durations):
+        super().__init__()
+        self.groups = groups
+        self.resolver = OctoCacheResolver(octo_root)
+        self.durations = dict(durations)
+        self.cancel = threading.Event()
+
+    @Slot()
+    def run(self):
+        try:
+            for group in self.groups:
+                if self.cancel.is_set():
+                    break
+                asset = SongSortCache.audio_asset(group)
+                if not asset:
+                    continue
+                key = SongSortCache.asset_key(asset)
+                if key in self.durations:
+                    continue
+                try:
+                    path = self.resolver.find(asset)
+                    if path:
+                        raw = path.read_bytes()
+                        if asset.extension == "mp3":
+                            self.durations[key] = float(MP3(io.BytesIO(raw)).info.length)
+                        else:
+                            converted = decode_game_audio_to_wav(asset, raw)
+                            self.durations[key] = wav_duration(converted.data)
+                except Exception:
+                    # Unavailable or unsupported audio remains at the end.
+                    continue
+        finally:
+            self.finished.emit(self.durations)
+
+
 class MainWindow(QMainWindow):
     COLUMNS = (
         "選択", "曲ID", "曲名", "作曲", "収録作品（参考）", "キャラクター", "種類", "歌唱", "バージョン",
@@ -321,6 +365,11 @@ class MainWindow(QMainWindow):
         self._drag_check_last_row: int | None = None
         self._drag_check_start_pos = None
         self._drag_check_active = False
+        self.sort_cache = SongSortCache(store.root)
+        self._duration_thread: QThread | None = None
+        self._duration_worker: DurationWorker | None = None
+        self._collator = QCollator(QLocale("ja_JP"))
+        self._collator.setNumericMode(True)
 
         self.setWindowTitle("Gakumas Music Extractor")
         self.resize(1280, 820)
@@ -417,6 +466,11 @@ class MainWindow(QMainWindow):
         self.search.setPlaceholderText("曲名、作詞・作曲者、収録作品、内部IDで検索（例: 018）")
         self.search.setClearButtonEnabled(True)
         self.search.setMinimumWidth(180)
+        self.sort_order = QComboBox()
+        for label, value in SORT_OPTIONS:
+            self.sort_order.addItem(label, value)
+        self.sort_order.setMinimumWidth(155)
+        self.sort_order.setToolTip("絞り込み結果の並び順を変更します")
 
         filter_fields = (
             ("キャラクター", self.character_filter),
@@ -424,13 +478,14 @@ class MainWindow(QMainWindow):
             ("歌唱", self.singing_filter),
             ("短縮版", self.short_filter),
             ("検索", self.search),
+            ("並び替え", self.sort_order),
         )
         for column, (label_text, widget) in enumerate(filter_fields):
             label = QLabel(label_text)
             label.setObjectName("fieldLabel")
             filters.addWidget(label, 0, column)
             filters.addWidget(widget, 1, column)
-        for column, stretch in enumerate((2, 1, 1, 1, 3)):
+        for column, stretch in enumerate((2, 1, 1, 1, 3, 1)):
             filters.setColumnStretch(column, stretch)
         filter_layout.addLayout(filters)
         root.addWidget(filter_card)
@@ -440,6 +495,7 @@ class MainWindow(QMainWindow):
         self.type_filter.selectionChanged.connect(self._type_filter_changed)
         self.short_filter.currentIndexChanged.connect(self._short_filter_changed)
         self.search.textChanged.connect(self.refresh_table)
+        self.sort_order.currentIndexChanged.connect(self._sort_changed)
 
         splitter = QSplitter(Qt.Vertical)
         self.table = QTableWidget(0, len(self.COLUMNS))
@@ -561,6 +617,10 @@ class MainWindow(QMainWindow):
     @Slot(object)
     def _scan_finished(self, result: ScanResult) -> None:
         self.scan_result = result
+        try:
+            self.sort_cache.record_seen(result.groups)
+        except OSError as exc:
+            self.append_log(f"並び替え履歴を保存できませんでした: {exc}")
         self.song_names = self.store.load_mapping("song_names.json")
         self.song_jackets = self.store.load_mapping("song_jackets.json")
         self.checked_keys.clear()
@@ -660,7 +720,8 @@ class MainWindow(QMainWindow):
                 if column >= 9:
                     item.setTextAlignment(Qt.AlignCenter)
                 self.table.setItem(row, column, item)
-        self.table.setSortingEnabled(True)
+        # Keep the explicit sort order consistent with checkbox/range selection.
+        # Qt's independent per-column sorting would reorder rows while filling.
         self._populating = False
         self._update_selection_label()
 
@@ -681,12 +742,15 @@ class MainWindow(QMainWindow):
         self.search.blockSignals(True)
         self.search.clear()
         self.search.blockSignals(False)
+        self.sort_order.blockSignals(True)
+        self.sort_order.setCurrentIndex(0)
+        self.sort_order.blockSignals(False)
         self.refresh_table()
 
     def _visible_groups(self) -> list[SongGroup]:
         if not self.scan_result:
             return []
-        return filter_groups(
+        groups = filter_groups(
             self.scan_result.groups,
             character_id=str(self.character_filter.currentData() or ""),
             data_types=self.type_filter.checked_data(),
@@ -694,6 +758,58 @@ class MainWindow(QMainWindow):
             short_version=self.short_filter.currentData(),
             search=self.search.text(),
         )
+        return sort_groups(
+            groups, str(self.sort_order.currentData() or "title"), self.characters,
+            self.sort_cache.group_durations(groups), self.sort_cache.first_seen,
+            self._collator.sortKey,
+        )
+
+    @Slot()
+    def _sort_changed(self) -> None:
+        self.refresh_table()
+        order = self.sort_order.currentData()
+        if not str(order).startswith("duration_"):
+            if self._duration_worker:
+                self._duration_worker.cancel.set()
+            return
+        if not self.scan_result or self._duration_thread:
+            return
+        groups = self._visible_groups()
+        if not any(self.sort_cache.audio_asset(group) and group.key not in self.sort_cache.group_durations([group]) for group in groups):
+            return
+        thread = QThread(self)
+        worker = DurationWorker(groups, self.scan_result.info.octo_root, self.sort_cache.durations)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.finished.connect(self._duration_finished)
+        worker.finished.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(self._duration_thread_finished)
+        self._duration_thread, self._duration_worker = thread, worker
+        for button in (self.rescan_button, self.settings_button, self.extract_button):
+            button.setEnabled(False)
+        self.append_log("曲の長さをローカル音源から確認中（未保存の音源は取得しません）")
+        thread.start()
+
+    @Slot(object)
+    def _duration_finished(self, durations) -> None:
+        self.sort_cache.durations.update(durations)
+        try:
+            self.sort_cache.save()
+        except OSError as exc:
+            self.append_log(f"曲の長さを保存できませんでした: {exc}")
+        self.append_log("曲の長さの確認終了。未確認の曲は末尾に表示します")
+        self.refresh_table()
+
+    @Slot()
+    def _duration_thread_finished(self) -> None:
+        if self._duration_thread:
+            self._duration_thread.deleteLater()
+        self._duration_thread = None
+        self._duration_worker = None
+        if not self._scan_thread and not self._extract_thread:
+            for button in (self.rescan_button, self.settings_button, self.extract_button):
+                button.setEnabled(True)
 
     @Slot()
     def _type_filter_changed(self) -> None:
@@ -1054,6 +1170,11 @@ class MainWindow(QMainWindow):
             app.setStyleSheet(system_style)
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        if self._duration_worker:
+            self._duration_worker.cancel.set()
+            self.status_label.setText("曲の長さの確認を停止中。終了後に閉じてください。")
+            event.ignore()
+            return
         if self._scan_thread or self._extract_thread:
             QMessageBox.information(
                 self,

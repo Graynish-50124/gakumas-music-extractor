@@ -172,6 +172,24 @@ def test_selection_cell_hit_area_range_and_visible_batch(tmp_path) -> None:
     app.processEvents()
 
 
+def test_sorting_preserves_checked_keys(tmp_path) -> None:
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(AppSettings(auto_scan=False), ConfigStore(tmp_path / "config"), auto_start=False)
+    groups = [
+        SongGroup("z", "all-001", "", KIND_GENERAL, SINGING_VOCAL, "game", "z", title="Z"),
+        SongGroup("a", "all-002", "", KIND_GENERAL, SINGING_VOCAL, "game", "a", title="A"),
+    ]
+    window.scan_result = SimpleNamespace(groups=groups)
+    window.checked_keys.add("z")
+    window.refresh_table()
+    assert window.table.item(0, 0).data(Qt.UserRole) == "a"
+    window.sort_order.setCurrentIndex(window.sort_order.findData("filename"))
+    assert window.checked_keys == {"z"}
+    assert window.table.item(1, 0).checkState() == Qt.Checked
+    window.close()
+    app.processEvents()
+
+
 @pytest.mark.parametrize("filter_kind", ["type", "search", "character", "short"])
 def test_hidden_checked_songs_cannot_leak_into_extraction(tmp_path, monkeypatch, filter_kind) -> None:
     app = QApplication.instance() or QApplication([])
